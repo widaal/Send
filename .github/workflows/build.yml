@@ -79,7 +79,18 @@ jobs:
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   web = new WebView(this);
-                  setContentView(web);
+                  final android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+                  root.addView(web);
+                  setContentView(root);
+                  // Di mode layar penuh, naikkan tampilan manual saat keyboard muncul
+                  root.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                      android.graphics.Rect r = new android.graphics.Rect();
+                      root.getWindowVisibleDisplayFrame(r);
+                      int full = root.getRootView().getHeight();
+                      int kb = full - r.bottom;
+                      int pad = kb > full * 0.15 ? kb : 0;
+                      if (root.getPaddingBottom() != pad) root.setPadding(0, 0, 0, pad);
+                  });
                   WebSettings s = web.getSettings();
                   s.setJavaScriptEnabled(true);
                   s.setDomStorageEnabled(true);
@@ -119,6 +130,15 @@ jobs:
                           : new String[]{"android.permission.RECORD_AUDIO", "android.permission.CAMERA"};
                   requestPermissions(perms, 2);
                   web.loadUrl("https://" + HOST + "/index.html");
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  if (focus) getWindow().getDecorView().setSystemUiVisibility(
+                          android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
               }
 
               @Override
