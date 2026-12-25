@@ -1,30 +1,232 @@
-name: Deploy Senda AI
+name: Build APK Senda AI
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
-
 jobs:
-  deploy:
+  apk:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/setup-java@v4
         with:
-          path: .
-      - id: deployment
-        uses: actions/deploy-pages@v4
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: senda-debug-keystore-v1
+      - name: Siapkan project Android
+        run: |
+          set -e
+          mkdir -p build-apk/app/src/main/java/com/senda/ai build-apk/app/src/main/assets
+          cp index.html build-apk/app/src/main/assets/index.html
+          cat > build-apk/settings.gradle <<'SENDA_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'SendaAI'
+          include ':app'
+          SENDA_EOF
+          cat > build-apk/app/build.gradle <<'SENDA_EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.senda.ai'
+            compileSdk 34
+            defaultConfig { applicationId 'com.senda.ai'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          SENDA_EOF
+          cat > build-apk/app/src/main/AndroidManifest.xml <<'SENDA_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <application android:label="Senda AI" android:icon="@android:drawable/sym_action_chat">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar" android:windowSoftInputMode="adjustResize"
+                  android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <receiver android:name=".SendaNotif" android:exported="false"/>
+            </application>
+          </manifest>
+          SENDA_EOF
+          cat > build-apk/app/src/main/java/com/senda/ai/MainActivity.java <<'SENDA_EOF'
+          package com.senda.ai;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class MainActivity extends Activity {
+              static final String HOST = "senda.app.local";
+              WebView web;
+              ValueCallback<Uri[]> files;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  web = new WebView(this);
+                  setContentView(web);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setDatabaseEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.addJavascriptInterface(new Api(), "AndroidAPI");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          if (!HOST.equals(r.getUrl().getHost())) return null;
+                          try {
+                              return new WebResourceResponse("text/html", "utf-8", getAssets().open("index.html"));
+                          } catch (java.io.IOException e) { return null; }
+                      }
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          if (HOST.equals(r.getUrl().getHost())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl())); } catch (Exception ignored) { }
+                          return true;
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(PermissionRequest r) { r.grant(r.getResources()); }
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (files != null) files.onReceiveValue(null);
+                          files = cb;
+                          try { startActivityForResult(p.createIntent(), 1); }
+                          catch (Exception e) { files = null; return false; }
+                          return true;
+                      }
+                  });
+                  SendaNotif.web = web;
+                  String[] perms = Build.VERSION.SDK_INT >= 33
+                          ? new String[]{"android.permission.POST_NOTIFICATIONS", "android.permission.RECORD_AUDIO", "android.permission.CAMERA"}
+                          : new String[]{"android.permission.RECORD_AUDIO", "android.permission.CAMERA"};
+                  requestPermissions(perms, 2);
+                  web.loadUrl("https://" + HOST + "/index.html");
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req != 1 || files == null) return;
+                  files.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+                  files = null;
+              }
+
+              @Override
+              public void onBackPressed() { moveTaskToBack(true); }
+
+              @Override
+              protected void onDestroy() {
+                  SendaNotif.web = null;
+                  web.destroy();
+                  super.onDestroy();
+              }
+
+              class Api {
+                  @JavascriptInterface
+                  public void notifyChat(String id, String title, String body) {
+                      SendaNotif.show(getApplicationContext(), id, title, body);
+                  }
+                  @JavascriptInterface
+                  public void notify(String title, String body) { notifyChat("senda", title, body); }
+                  @JavascriptInterface
+                  public String takeReplies() { return SendaNotif.take(getApplicationContext()); }
+              }
+          }
+          SENDA_EOF
+          cat > build-apk/app/src/main/java/com/senda/ai/SendaNotif.java <<'SENDA_EOF'
+          // Ganti baris package sesuai project APK kamu.
+          package com.senda.ai;
+
+          import android.app.*;
+          import android.content.*;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.webkit.WebView;
+          import org.json.*;
+
+          public class SendaNotif extends BroadcastReceiver {
+              static final String CH = "senda_chat", KEY = "reply";
+              public static WebView web; // isi di MainActivity: SendaNotif.web = webView;
+
+              // Panggil dari @JavascriptInterface notifyChat(id, title, body)
+              public static void show(Context c, String id, String title, String body) {
+                  NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+                  nm.createNotificationChannel(new NotificationChannel(CH, "Chat", NotificationManager.IMPORTANCE_HIGH));
+
+                  int mutable = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+                  Intent i = new Intent(c, SendaNotif.class).putExtra("id", id);
+                  PendingIntent reply = PendingIntent.getBroadcast(c, id.hashCode(), i,
+                          PendingIntent.FLAG_UPDATE_CURRENT | mutable);
+                  Notification.Action act = new Notification.Action.Builder(null, "Balas", reply)
+                          .addRemoteInput(new RemoteInput.Builder(KEY).setLabel("Tulis balasan").build())
+                          .build();
+
+                  PendingIntent open = PendingIntent.getActivity(c, 0,
+                          c.getPackageManager().getLaunchIntentForPackage(c.getPackageName()),
+                          PendingIntent.FLAG_IMMUTABLE);
+
+                  nm.notify(id.hashCode(), new Notification.Builder(c, CH)
+                          .setSmallIcon(c.getApplicationInfo().icon)
+                          .setContentTitle(title)
+                          .setContentText(body)
+                          .setStyle(new Notification.BigTextStyle().bigText(body))
+                          .setContentIntent(open)
+                          .addAction(act)
+                          .setAutoCancel(true)
+                          .build());
+              }
+
+              @Override
+              public void onReceive(Context c, Intent intent) {
+                  Bundle r = RemoteInput.getResultsFromIntent(intent);
+                  String id = intent.getStringExtra("id");
+                  if (r == null || id == null) return;
+                  String text = String.valueOf(r.getCharSequence(KEY));
+                  ((NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE)).cancel(id.hashCode());
+
+                  if (web != null) {
+                      web.post(() -> web.evaluateJavascript("window.sendaNotifReply(" + JSONObject.quote(id)
+                              + "," + JSONObject.quote(text) + ")", null));
+                      return;
+                  }
+                  // Aplikasi sudah mati: simpan, diproses saat dibuka lagi
+                  SharedPreferences p = c.getSharedPreferences("senda", Context.MODE_PRIVATE);
+                  try {
+                      JSONArray a = new JSONArray(p.getString("q", "[]"));
+                      a.put(new JSONObject().put("id", id).put("text", text));
+                      p.edit().putString("q", a.toString()).apply();
+                  } catch (JSONException ignored) { }
+              }
+
+              // Panggil dari @JavascriptInterface takeReplies()
+              public static String take(Context c) {
+                  SharedPreferences p = c.getSharedPreferences("senda", Context.MODE_PRIVATE);
+                  String q = p.getString("q", "[]");
+                  p.edit().remove("q").apply();
+                  return q;
+              }
+          }
+          SENDA_EOF
+      - name: Build APK
+        run: gradle -p build-apk :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SendaAI-apk
+          path: build-apk/app/build/outputs/apk/debug/app-debug.apk
